@@ -1,24 +1,24 @@
 # CNRL Navigation
 
-Новый проект автомобильной GPS-навигации по территории, охваченной базой CNRL MAP.
+An online vehicle navigation prototype for the area covered by the CNRL MAP database.
 
-## Текущий прототип
+## Current prototype
 
-- MapLibre GL JS для отображения карты.
-- 487 объектов из базы CNRL MAP (названия и координаты).
-- Поиск объектов и выбор пункта назначения.
-- Получение текущего GPS-положения браузера.
-- Онлайн-маршрут для автомобиля через OSRM.
-- GitHub Pages для публикации.
+- MapLibre GL JS map interface.
+- 487 locations from the CNRL MAP database (names and coordinates).
+- Location search and destination selection.
+- Browser GPS positioning.
+- Online driving routes powered by OSRM.
+- GitHub Pages hosting.
 
-## Ограничения текущей версии
+## Current limitations
 
-Это первый онлайн-прототип, а не законченная навигационная система. Дорожная сеть OpenStreetMap может не содержать частные дороги, зимники и подъезды к объектам CNRL. Если маршрут не строится, это не означает, что физической дороги нет. Нужна проверенная дорожная сеть.
+This is an early online prototype, not a complete navigation system. OpenStreetMap road data may not include private roads, winter roads, or access roads to CNRL locations. If a route cannot be generated, that does not mean the physical road does not exist. A verified road network is required.
 
-Полный офлайн-режим ещё не реализован. Следующие этапы: локальные карты, дорожные данные, офлайн-поиск и локальная маршрутизация, PWA-кэширование и тесты на телефонах.
+Full offline functionality has not been implemented yet. Planned next steps include offline map data, road data, offline search and routing, PWA caching, and testing on mobile devices.
 
-## Публикация
+## Deployment
 
-Сайт: https://maksjoy.github.io/imagefinder/
+Website: https://maksjoy.github.io/imagefinder/
 
-GitHub Actions публикует содержимое ветки `main` на GitHub Pages.
+GitHub Actions publishes the contents of the `main` branch to GitHub Pages.
