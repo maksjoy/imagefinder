@@ -287,15 +287,32 @@ let map,userPosition=null,destination=null,userMarker=null,activeName=null,activ
 let gpsWatchId=null,capGeoWatchId=null,capGeoWatchStarting=false,recordingTrack=false,trackCoordinates=[],trackDistance=0,lastTrackPoint=null,followUser=true;
 let destMarker=null,mapStyle='roadmap',lastRoute=null,swapped=false,prevPos=null,prevPosTime=0,lastBearing=0;
 let routeProgressM=0,lastTrimM=-Infinity,navRouteCoords=null,navSnapPoint=null,navSnapIndex=0;
+let smoothSpeed=null,speedPos=null,speedPosTime=0;
 const center=[-113.40,56.035];
 const FOLLOW_ZOOM=15,NAV_ZOOM=16,NAV_PITCH=50;
 function toast(message){const el=$('toast');el.textContent=message;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),3800)}
 function haversine(a,b){const R=6371000,rad=x=>x*Math.PI/180,dLat=rad(b[1]-a[1]),dLng=rad(b[0]-a[0]);const q=Math.sin(dLat/2)**2+Math.cos(rad(a[1]))*Math.cos(rad(b[1]))*Math.sin(dLng/2)**2;return 2*R*Math.asin(Math.sqrt(q))}
 function fmtDist(m){if(m==null||isNaN(m))return'—';if(m<1000)return Math.round(m/10)*10+' m';return (m/1000).toFixed(m<10000?1:0)+' km'}
 function fmtDur(s){const min=Math.round(s/60);if(min<60)return min+' min';return Math.floor(min/60)+' h '+(min%60)+' min'}
+/* ETA helpers: speed is the smoothed GPS speed; when it is missing or the
+   user is barely moving, estimate at 30 km/h (typical lease-road pace).
+   An ETA for a remaining distance over 100 m is never allowed to be 0. */
+function etaSpeed(){return (smoothSpeed!=null&&smoothSpeed>=1)?smoothSpeed:(30/3.6)}
+function etaFor(distM){let s=distM/etaSpeed();if(distM>100&&s<60)s=60;return s}
+const COMPASS16=['north','north-northeast','northeast','east-northeast','east','east-southeast','southeast','south-southeast','south','south-southwest','southwest','west-southwest','west','west-northwest','northwest','north-northwest'];
+function compass16(deg){return COMPASS16[Math.round(((deg%360)+360)%360/22.5)%16]}
 
-/* ---------- Map styles (roadmap = OSM, satellite = Esri) ---------- */
+/* ---------- Map styles (roadmap = OSM online, satellite = Esri online,
+   offline = bundled PMTiles vector package, native app only) ---------- */
+let offlineReady=false;
+function offlineStyleDef(){
+  const O=window.CNRL_OFFLINE;
+  return{version:8,glyphs:'assets/fonts/{fontstack}/{range}.pbf',
+    sources:{protomaps:{type:'vector',url:'pmtiles://cnrl-offline',attribution:'© OpenStreetMap contributors'}},
+    layers:O.basemapsLayers('protomaps',O.namedFlavor('light'),{lang:'en'})};
+}
 function styleDef(kind){
+  if(kind==='offline'&&offlineReady)return offlineStyleDef();
   if(kind==='satellite')return{version:8,sources:{
     base:{type:'raster',tiles:['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],tileSize:256,maxzoom:19,attribution:'Imagery © Esri, Maxar, Earthstar Geographics'},
     labels:{type:'raster',tiles:['https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}'],tileSize:256,maxzoom:19,attribution:'Labels © Esri'}},
@@ -305,6 +322,26 @@ function styleDef(kind){
     layers:[{id:'base',type:'raster',source:'base'}]};
 }
 map=new maplibregl.Map({container:'map',style:styleDef('roadmap'),center,zoom:10.4,maxZoom:19,attributionControl:{compact:true}});
+/* Offline map package: when the vendor bundle is present (native app), load
+   the bundled PMTiles archive ONCE into memory and serve tiles from the
+   buffer — Capacitor's WebView server does not honour HTTP Range requests,
+   so streaming the file would be unreliable. On the web version the bundle
+   is absent (or the fetch 404s) and everything stays online, as before. */
+async function initOfflineMap(){
+  const O=window.CNRL_OFFLINE;if(!O||!window.maplibregl)return;
+  try{
+    const res=await fetch('assets/cnrl-area-z15.pmtiles');
+    if(!res.ok)return;
+    const buf=await res.arrayBuffer();
+    if(!buf||buf.byteLength<100000)return;
+    const src={getKey:()=>'cnrl-offline',getBytes:(off,len)=>Promise.resolve({data:buf.slice(off,off+len)})};
+    const protocol=new O.Protocol();
+    protocol.add(new O.PMTiles(src));
+    maplibregl.addProtocol('pmtiles',protocol.tile);
+    offlineReady=true;
+    if(capIsNative())setMapStyle('offline');
+  }catch(e){}
+}
 map.addControl(new maplibregl.NavigationControl({showCompass:false}),'bottom-right');
 map.addControl(new maplibregl.ScaleControl({maxWidth:90,unit:'metric'}),'bottom-right');
 
@@ -317,11 +354,21 @@ pinEl.innerHTML='<svg width="38" height="50" viewBox="0 0 24 32"><path d="M12 0C
 pinEl.style.filter='drop-shadow(0 2px 3px rgba(0,0,0,.4))';pinEl.style.cursor='pointer';
 
 function wellsGeojson(){return{type:'FeatureCollection',features:WELLS.map((w,i)=>({type:'Feature',id:i,geometry:{type:'Point',coordinates:[w.lng,w.lat]},properties:{name:w.name}}))}}
-let trackData=null,routeData=null;
+let trackData=null,routeData=null,directData=null;
+/* Route / direct line: white casing under a Google-blue core, so the line
+   stays clearly visible on satellite imagery. Rebuilt from routeData after
+   EVERY base-style change (style.load) — the line can never be lost by
+   toggling the basemap. */
+function ensureRouteLayers(){
+  if(!routeData)return;
+  if(!map.getSource('route'))map.addSource('route',{type:'geojson',data:routeData});
+  if(!map.getLayer('route-casing'))map.addLayer({id:'route-casing',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#ffffff','line-width':11,'line-opacity':.95}});
+  if(!map.getLayer('route-line'))map.addLayer({id:'route-line',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1a73e8','line-width':6,'line-opacity':.95}});
+}
 function addAppLayers(){
   if(!map.getSource('wells')){map.addSource('wells',{type:'geojson',data:wellsGeojson()});}
   if(!map.getLayer('well-points'))map.addLayer({id:'well-points',type:'circle',source:'wells',paint:{'circle-color':'#f9ab00','circle-radius':5,'circle-stroke-width':1.6,'circle-stroke-color':'#fff'}});
-  if(routeData){if(!map.getSource('route'))map.addSource('route',{type:'geojson',data:routeData});if(!map.getLayer('route-line'))map.addLayer({id:'route-line',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1a73e8','line-width':6,'line-opacity':.9}});}
+  ensureRouteLayers();
   if(trackData&&trackCoordinates.length>1){if(!map.getSource('track'))map.addSource('track',{type:'geojson',data:trackData});if(!map.getLayer('track-line'))map.addLayer({id:'track-line',type:'line',source:'track',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1a73e8','line-width':5,'line-opacity':.85}});}
   if(navRouteCoords)trimRouteLine();
 }
@@ -333,13 +380,22 @@ map.on('load',()=>{
   map.on('mouseleave','well-points',()=>map.getCanvas().style.cursor='');
   map.on('click',e=>{const hits=map.queryRenderedFeatures(e.point,{layers:['well-points']});if(hits.length)return;selectDestination({name:'Selected map point',lat:e.lngLat.lat,lng:e.lngLat.lng});});
 });
-$('layersBtn').onclick=()=>{
-  mapStyle=mapStyle==='roadmap'?'satellite':'roadmap';
-  map.setStyle(styleDef(mapStyle));
-  $('layersLabel').textContent=mapStyle==='roadmap'?'Satellite':'Map';
-  $('layersThumb').src=mapStyle==='roadmap'
+const STYLE_ORDER=['roadmap','satellite','offline'];
+const STYLE_NAMES={roadmap:'Map',satellite:'Satellite',offline:'Offline map'};
+function setMapStyle(kind){
+  if(kind==='offline'&&!offlineReady)kind='roadmap';
+  mapStyle=kind;
+  map.setStyle(styleDef(kind));
+  const avail=STYLE_ORDER.filter(s=>s!=='offline'||offlineReady);
+  const next=avail[(avail.indexOf(mapStyle)+1)%avail.length];
+  $('layersLabel').textContent=STYLE_NAMES[next];
+  $('layersThumb').src=next==='satellite'
     ?'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/10/342/277'
     :'https://tile.openstreetmap.org/10/277/342.png';
+}
+$('layersBtn').onclick=()=>{
+  const avail=STYLE_ORDER.filter(s=>s!=='offline'||offlineReady);
+  setMapStyle(avail[(avail.indexOf(mapStyle)+1)%avail.length]);
 };
 
 /* ---------- Views ---------- */
@@ -413,7 +469,9 @@ $('dirSwap').onclick=()=>{
 };
 function updateRouteButtons(){
   const can=!!(userPosition&&destination);
-  $('buildRoute').disabled=!can;$('startNav').disabled=!(can&&lastRoute);
+  /* Start must work WITHOUT a road route too: direct-line mode needs only
+     a GPS fix and a destination. */
+  $('buildRoute').disabled=!can;$('startNav').disabled=!can;
   $('dirOrigin').value=swapped?(destination?destination.name:''):(userPosition?'Your location (GPS)':'Your location — enable GPS');
 }
 
@@ -441,7 +499,13 @@ function stopSpeech(){
 /* ---------- GPS ---------- */
 function updateLivePosition(pos){
   const c=pos.coords,next=[c.longitude,c.latitude];
-  if(prevPos&&(c.speed==null||c.speed<0.5)){const dt=(pos.timestamp-prevPosTime)/1000;if(dt>0.5){const d=haversine(prevPos,next);const b=bearingDeg(prevPos,next);if(d>3)lastBearing=b;}}
+  /* Smoothed speed for ETA estimates: prefer the GPS speed reading, else
+     derive it from consecutive fixes; ignore GPS jumps (>60 m/s). Also
+     keeps lastBearing fresh whenever the user actually moves. */
+  let spd=(typeof c.speed==='number'&&isFinite(c.speed)&&c.speed>=0)?c.speed:null;
+  if(speedPos){const dt=(pos.timestamp-speedPosTime)/1000;if(dt>0.5){const d=haversine(speedPos,next);if(spd==null){const derived=d/dt;if(derived<=60)spd=derived;}if(d>3)lastBearing=bearingDeg(speedPos,next);}}
+  if(spd!=null&&spd<=60)smoothSpeed=(smoothSpeed==null)?spd:(smoothSpeed*0.65+spd*0.35);
+  speedPos=next;speedPosTime=pos.timestamp;
   prevPos=next;prevPosTime=pos.timestamp;
   userPosition=next;
   if(!userMarker)userMarker=new maplibregl.Marker({element:dotEl,anchor:'center'}).setLngLat(next).setPopup(new maplibregl.Popup().setText('Your live location')).addTo(map);
@@ -543,22 +607,46 @@ function toggleTrack(){
 $('locate').onclick=locate;$('mapLocate').onclick=locate;$('trackToggle').onclick=toggleTrack;
 
 /* ---------- Routing (OSRM) ---------- */
-function clearRouteLine(){if(map.getLayer('route-line'))map.removeLayer('route-line');if(map.getSource('route'))map.removeSource('route');routeData=null}
+function clearRouteLine(){clearRouteLineKeep();routeData=null;directData=null}
 function drawRoute(geometry){
   routeData={type:'Feature',geometry,properties:{}};
   clearRouteLineKeep();
-  map.addSource('route',{type:'geojson',data:routeData});
-  map.addLayer({id:'route-line',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1a73e8','line-width':6,'line-opacity':.9}});
+  ensureRouteLayers();
 }
-function clearRouteLineKeep(){if(map.getLayer('route-line'))map.removeLayer('route-line');if(map.getSource('route'))map.removeSource('route')}
+function drawDirectLine(){
+  if(!userPosition||!navTarget)return;
+  directData={type:'Feature',geometry:{type:'LineString',coordinates:[userPosition,navTarget]},properties:{}};
+  routeData=directData;
+  const src=map.getSource('route');
+  if(src)src.setData(directData);else ensureRouteLayers();
+}
+function clearRouteLineKeep(){if(map.getLayer('route-line'))map.removeLayer('route-line');if(map.getLayer('route-casing'))map.removeLayer('route-casing');if(map.getSource('route'))map.removeSource('route')}
 async function fetchRoute(from,to){
   const coords=from.join(',')+';'+to.join(',');
   const url='https://router.project-osrm.org/route/v1/driving/'+coords+'?overview=full&geometries=geojson&steps=true';
-  const response=await fetch(url);
+  /* Hard 9 s timeout: with poor field coverage a routing request must fail
+     fast and fall back, never hang the navigation UI. */
+  const ctl=('AbortController' in window)?new AbortController():null;
+  const timer=ctl?setTimeout(()=>ctl.abort(),9000):null;
+  let response;
+  try{response=await fetch(url,ctl?{signal:ctl.signal}:undefined);}
+  finally{if(timer)clearTimeout(timer)}
   if(!response.ok)throw new Error('Routing service is unavailable');
   const data=await response.json();
   if(data.code!=='Ok'||!data.routes||!data.routes.length)throw new Error('No route found on the available roads');
   return data.routes[0];
+}
+/* OSRM snaps both ends of a route to the nearest MAPPED road. Around the
+   CNRL leases the nearest mapped road can be kilometres from the actual
+   pad, which makes the returned route useless (and put its "arrival" point
+   on a road the driver merely passes). A route is only usable when both
+   snapped ends are close to the real start and destination. */
+function routeUsable(route,from,to){
+  if(!route||!route.geometry||!route.geometry.coordinates||route.geometry.coordinates.length<2)return false;
+  const cs=route.geometry.coordinates;
+  if(haversine(cs[0],from)>200)return false;
+  if(haversine(cs[cs.length-1],to)>200)return false;
+  return true;
 }
 function routeEndpoints(){
   if(!userPosition||!destination)return null;
@@ -569,6 +657,14 @@ async function buildRoute(){
   const b=$('buildRoute');b.disabled=true;$('buildLabel').textContent='Building route…';
   try{
     const route=await fetchRoute(ep.from,ep.to);
+    if(!routeUsable(route,ep.from,ep.to)){
+      lastRoute=null;clearRouteLine();
+      $('routeBig').textContent='No road route here';
+      $('routeSub').textContent='The mapped road network does not reach this location. Start navigation anyway — it will guide you by direct line (compass heading + distance) to the destination.';
+      $('routeSummary').style.display='block';
+      toast('No road route — navigation will use a direct line');
+      return;
+    }
     lastRoute=route;drawRoute(route.geometry);
     const bounds=new maplibregl.LngLatBounds(ep.from,ep.from);
     route.geometry.coordinates.forEach(c=>bounds.extend(c));
@@ -594,6 +690,11 @@ $('dirClear').onclick=clearRoute;
 
 /* ---------- Turn-by-turn navigation + voice ---------- */
 let navigating=false,navSteps=[],navIndex=0,navMuted=false,offRouteCount=0,rerouting=false,navAnn={};
+/* navMode: 'road' (OSRM turn-by-turn) or 'direct' (straight-line compass
+   guidance — the fallback for lease areas with no mapped roads).
+   navTarget is the [lng,lat] the driver must actually reach; arrival is
+   judged ONLY against it, never against route geometry or OSRM steps. */
+let navMode='road',navTarget=null,navTargetName='',lastOsrmRetry=0,recalcTried=false;
 const ARROWS={
   straight:'<svg viewBox="0 0 24 24"><path d="M12 2 5 11h4v11h6V11h4z"/></svg>',
   left:'<svg viewBox="0 0 24 24"><path d="M11 5V2L4 8l7 6V9.5c4.5 0 7 2.2 8.5 6 .4 1 .6 2 .6 3.5-1.5-4-4-6.5-9-7z" transform="scale(-1,1) translate(-24,0)"/></svg>',
@@ -692,31 +793,107 @@ function resetRouteProgress(){
 }
 async function startNav(){
   if(!destination||!userPosition){toast('GPS position and destination are required');return}
-  if(!lastRoute){await buildRoute();if(!lastRoute){toast('Build the route first');return}}
-  navSteps=buildNavSteps(lastRoute);
-  if(!navSteps.length){toast('No turn-by-turn steps for this route');return}
-  navIndex=navSteps.findIndex(s=>s.step.maneuver.type!=='depart');
-  if(navIndex<0)navIndex=0;
-  navAnn={};offRouteCount=0;rerouting=false;navigating=true;followUser=true;
+  const ep=routeEndpoints();if(!ep)return;
+  navTarget=ep.to;navTargetName=swapped?'your location':destination.name;
+  lastOsrmRetry=0;recalcTried=false;offRouteCount=0;rerouting=false;navAnn={};
+  navigating=true;followUser=true;
   keepScreenAwake();
-  resetRouteProgress();
   document.body.classList.add('navigating');
   $('navBanner').classList.add('on');$('navCard').classList.add('on');
   map.easeTo({center:userPosition,zoom:NAV_ZOOM,pitch:NAV_PITCH,duration:800});
-  updateNavBanner();
-  speakNow('Starting navigation to '+destination.name+'. '+navSteps[0].text);
-  toast('Navigation started — keep this page open');
+  /* Try a road route first. Around the leases OSRM usually cannot serve
+     the trip (no mapped roads, or a snap kilometres away) — then guidance
+     falls back to the direct line instead of failing. */
+  let route=routeUsable(lastRoute,ep.from,ep.to)?lastRoute:null;
+  if(!route){
+    try{const r=await fetchRoute(userPosition,ep.to);if(routeUsable(r,userPosition,ep.to))route=r;}catch(e){}
+  }
+  if(!navigating)return;
+  if(route){
+    lastRoute=route;navMode='road';
+    drawRoute(route.geometry);
+    navSteps=buildNavSteps(route);
+    if(navSteps.length){
+      navIndex=navSteps.findIndex(s=>s.step.maneuver.type!=='depart');
+      if(navIndex<0)navIndex=0;
+      resetRouteProgress();
+      updateNavBanner();
+      speakNow('Starting navigation to '+destination.name+'. '+navSteps[0].text);
+      toast('Navigation started — keep this page open');
+      return;
+    }
+  }
+  enterDirectMode();
+  speakNow('Direct line to destination — no road route here');
+  toast('Navigation started — direct line to '+navTargetName);
+}
+/* ---------- Direct-line (compass) guidance ----------
+   Used whenever the road network cannot serve the trip. There is no
+   "off route" in this mode — you cannot be off a straight line — so the
+   banner simply shows the heading and the live straight-line distance. */
+function enterDirectMode(){
+  navMode='direct';navSteps=[];navIndex=0;rerouting=false;offRouteCount=0;
+  lastOsrmRetry=Date.now(); /* the 60 s silent-retry clock starts now */
+  navRouteCoords=null;navSnapPoint=null;
+  drawDirectLine();
+  updateDirectBanner();
+}
+function updateDirectBanner(){
+  if(!userPosition||!navTarget)return;
+  const d=haversine(userPosition,navTarget);
+  const brg=bearingDeg(userPosition,navTarget);
+  const rel=brg-(map?map.getBearing():0);
+  $('navArrow').innerHTML=ARROWS.straight;
+  $('navArrow').style.transform='rotate('+rel+'deg)';
+  $('navDist').textContent=fmtDist(d);
+  $('navRoad').textContent='Head '+compass16(brg)+' · '+fmtDist(d)+' to '+navTargetName;
+  const eta=etaFor(d);
+  $('navEta').textContent=fmtDur(eta);
+  const arrival=new Date(Date.now()+eta*1000);
+  $('navRemain').innerHTML=fmtDist(d)+' remaining (straight line)<br>Arrival ≈ '+arrival.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+}
+function directUpdate(){
+  drawDirectLine();
+  updateDirectBanner();
+  /* Silently retry OSRM at most once a minute; switch back to road mode
+     only if a usable route appears AND we are actually near it. No voice
+     announcement either way — the banner just changes. */
+  const now=Date.now();
+  if(now-lastOsrmRetry<60000)return;
+  lastOsrmRetry=now;
+  fetchRoute(userPosition,navTarget).then(r=>{
+    if(!navigating||navMode!=='direct')return;
+    if(routeUsable(r,userPosition,navTarget)&&distToPolyline(userPosition,r.geometry.coordinates)<=100){
+      lastRoute=r;navMode='road';recalcTried=false;navAnn={};
+      drawRoute(r.geometry);
+      navSteps=buildNavSteps(r);
+      navIndex=navSteps.findIndex(s=>s.step.maneuver.type!=='depart');if(navIndex<0)navIndex=0;
+      resetRouteProgress();updateNavBanner();
+    }
+  }).catch(()=>{});
 }
 function updateNavBanner(){
+  if(navMode==='direct'){updateDirectBanner();return}
   const cur=navSteps[navIndex];if(!cur)return;
+  $('navArrow').style.transform='';
   $('navArrow').innerHTML=arrowFor(cur.step);
   const d=userPosition?haversine(userPosition,cur.loc):null;
   $('navDist').textContent=fmtDist(d);
   $('navRoad').textContent=cur.text;
-  let remain=0;for(let i=navIndex;i<navSteps.length;i++)remain+=navSteps[i].distAfter;
-  if(d!=null&&navIndex>0)remain=remain-navSteps[navIndex].distAfter+d;
+  /* Remaining distance: prefer measured progress along the route geometry;
+     fall back to the step sums before any progress has been recorded. */
+  let remain;
+  if(routeProgressM>0&&lastRoute)remain=Math.max(0,lastRoute.distance-routeProgressM);
+  else{remain=0;for(let i=navIndex;i<navSteps.length;i++)remain+=navSteps[i].distAfter;
+    if(d!=null&&navIndex>0)remain=Math.max(0,remain-navSteps[navIndex].distAfter+d);}
   const total=lastRoute?lastRoute.distance:remain;
-  const eta=total>0&&lastRoute?lastRoute.duration*(remain/total):0;
+  /* Remaining time: the route's own duration scaled by remaining distance
+     when it is sane; otherwise (missing/zero — a degenerate OSRM route)
+     estimate from remaining distance and current speed. Never "0 min"
+     while more than 100 m remain. */
+  let eta=(total>0&&lastRoute&&lastRoute.duration>0)?lastRoute.duration*(remain/total):0;
+  if(!(eta>0))eta=etaFor(remain);
+  if(remain>100&&eta<60)eta=Math.max(eta,etaFor(remain));
   $('navEta').textContent=fmtDur(eta);
   const arrival=new Date(Date.now()+eta*1000);
   $('navRemain').innerHTML=fmtDist(remain)+' remaining<br>Arrival ≈ '+arrival.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
@@ -729,20 +906,29 @@ function navCamera(c){
   map.easeTo({center:userPosition,pitch:NAV_PITCH,bearing:bearing||0,duration:600});
 }
 function navUpdate(pos,c){
-  if(!navigating||rerouting||!navSteps.length)return;
+  if(!navigating)return;
+  /* ARRIVAL — declared ONLY from the real GPS distance to the destination
+     coordinates (within 50 m), in both modes. Route progress, step index
+     and OSRM remaining distance must never declare arrival on their own:
+     OSRM snaps the route end to the nearest mapped road, which can be far
+     from the actual well pad (this caused false "You have arrived"
+     announcements while the destination was still over a kilometre away). */
+  if(navTarget&&haversine(pos,navTarget)<=50){arriveNav();return}
+  if(navMode==='direct'){directUpdate();return}
+  if(rerouting||!navSteps.length)return;
   const cur=navSteps[navIndex];if(!cur)return;
   const d=haversine(pos,cur.loc);
-  /* voice announcements at thresholds */
+  const isArriveStep=cur.step.maneuver.type==='arrive';
+  /* voice announcements at thresholds — never keyed to the arrive step:
+     its location is the snapped route end, not the destination */
   const key=navIndex;
-  if(d<=520&&!navAnn[key+'_500']){navAnn[key+'_500']=1;if(navIndex>0||true){const t=cur.text.charAt(0).toLowerCase()+cur.text.slice(1);speak('In 500 metres, '+t)}}
-  if(d<=170&&!navAnn[key+'_150']){navAnn[key+'_150']=1;const t=cur.text.charAt(0).toLowerCase()+cur.text.slice(1);speak('In 150 metres, '+t)}
-  /* arrival */
-  if(cur.step.maneuver.type==='arrive'&&d<35){arriveNav();return}
-  /* advance past maneuver */
+  if(!isArriveStep&&d<=520&&!navAnn[key+'_500']){navAnn[key+'_500']=1;const t=cur.text.charAt(0).toLowerCase()+cur.text.slice(1);speak('In 500 metres, '+t)}
+  if(!isArriveStep&&d<=170&&!navAnn[key+'_150']){navAnn[key+'_150']=1;const t=cur.text.charAt(0).toLowerCase()+cur.text.slice(1);speak('In 150 metres, '+t)}
+  /* advance past maneuver (advancing ONTO the arrive step stays silent —
+     arrival itself is announced only by the GPS-distance check above) */
   if(d<30&&navIndex<navSteps.length-1){
     navIndex++;const nx=navSteps[navIndex];
-    if(nx.step.maneuver.type==='arrive'){/* wait for arrival check */}
-    else speakNow(nx.text);
+    if(nx.step.maneuver.type!=='arrive')speakNow(nx.text);
   }
   updateNavBanner();
   /* travelled route disappears behind the user: snap progress along the
@@ -754,27 +940,39 @@ function navUpdate(pos,c){
       if(routeProgressM-lastTrimM>5){lastTrimM=routeProgressM;trimRouteLine();}
     }
   }
-  /* off-route detection */
+  /* off-route detection: two consecutive fixes >50 m from the route */
   if(lastRoute&&lastRoute.geometry){
     const off=distToPolyline(pos,lastRoute.geometry.coordinates);
-    if(off>50){offRouteCount++;if(offRouteCount>=2)reroute();}
-    else offRouteCount=0;
+    if(off>50){offRouteCount++;if(offRouteCount>=2)handleOffRoute();}
+    else{offRouteCount=0;recalcTried=false;}
   }
 }
-async function reroute(){
-  if(rerouting||!navigating)return;rerouting=true;offRouteCount=0;
-  speakNow('Recalculating route');
-  toast('Off route — recalculating…');
+/* Off-route handling — deliberately quiet. ONE silent recalculation attempt
+   (no voice line, no banner: the last instruction stays on screen, and the
+   fetch has a hard 9 s timeout so nothing can hang on "recalculating").
+   If the attempt fails, or the new route still does not reach the driver,
+   guidance switches to direct mode with a single calm voice line. There
+   are no repeated off-route announcements, ever. */
+async function handleOffRoute(){
+  if(rerouting||!navigating||navMode!=='road')return;
+  if(recalcTried){enterDirectMode();speakNow('Direct line to destination');return}
+  recalcTried=true;rerouting=true;offRouteCount=0;
   try{
-    const ep=routeEndpoints();if(!ep)throw new Error('no endpoints');
-    const route=await fetchRoute(userPosition,ep.to);
+    const route=await fetchRoute(userPosition,navTarget);
+    if(!navigating||navMode!=='road')return;
+    if(!routeUsable(route,userPosition,navTarget)||distToPolyline(userPosition,route.geometry.coordinates)>100)
+      throw new Error('route does not reach here');
     lastRoute=route;drawRoute(route.geometry);
     navSteps=buildNavSteps(route);
     navIndex=navSteps.findIndex(s=>s.step.maneuver.type!=='depart');if(navIndex<0)navIndex=0;
     navAnn={};resetRouteProgress();updateNavBanner();
-    if(navSteps[navIndex])speak(navSteps[navIndex].text);
-  }catch(e){toast('Reroute failed: '+e.message)}
-  finally{rerouting=false}
+    rerouting=false;
+  }catch(e){
+    if(!navigating)return;
+    rerouting=false;
+    enterDirectMode();
+    speakNow('Direct line to destination');
+  }
 }
 function arriveNav(){
   speakNow('You have arrived at your destination');
@@ -783,7 +981,12 @@ function arriveNav(){
 }
 function exitNav(keepToast){
   navigating=false;navSteps=[];navIndex=0;
-  if(routeData&&map.getSource('route'))map.getSource('route').setData(routeData);
+  /* Restore the full road-route preview (if any) in place of the trimmed
+     route or the direct line that navigation was drawing. */
+  if(lastRoute&&lastRoute.geometry){routeData={type:'Feature',geometry:lastRoute.geometry,properties:{}};const src=map.getSource('route');if(src)src.setData(routeData);else ensureRouteLayers();}
+  else clearRouteLine();
+  navMode='road';navTarget=null;navTargetName='';recalcTried=false;lastOsrmRetry=0;
+  $('navArrow').style.transform='';
   navRouteCoords=null;navSnapPoint=null;navSnapIndex=0;routeProgressM=0;lastTrimM=-Infinity;
   stopSpeech();allowScreenSleep();
   document.body.classList.remove('navigating');
@@ -894,6 +1097,7 @@ sheetToggle.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();ap
 window.addEventListener('resize',()=>{if(!sheetDrag&&window.innerWidth<=760)applySheetState(sheetState)});
 renderList();
 updateRouteButtons();
+initOfflineMap();
 </script>
 </body>
 </html>
