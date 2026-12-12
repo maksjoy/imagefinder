@@ -146,10 +146,8 @@ body.navigating .searchbar,body.navigating .chips,body.navigating .side,body.nav
  .chips{left:10px;right:10px;top:66px}
  .side{left:0;right:0;top:auto;bottom:0;width:100%;max-width:100%;height:118px;max-height:76dvh;border-radius:20px 20px 0 0;box-shadow:0 -2px 14px rgba(32,33,36,.25)}
  .side.anim{transition:height .28s cubic-bezier(.25,.8,.3,1)}
- .side.half{height:45dvh}
- .side.expanded{height:68dvh}
  .side:not(.expanded) .results,.side:not(.expanded) .placeinfo,.side:not(.expanded) .dirbody{overflow:hidden}
- .sheetbar{display:flex;flex:none;height:36px;align-items:center;justify-content:center;cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none}
+ .sheetbar{display:flex;flex:none;height:44px;align-items:center;justify-content:center;cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none;position:relative;z-index:2;pointer-events:auto}
  .sheetbar:active{cursor:grabbing}
  .sheet-grip{width:36px;height:4px;border-radius:3px;background:#c4c7c5}
  .live-panel{top:auto;bottom:128px;right:10px;width:186px}
@@ -739,48 +737,94 @@ $('navMute').onclick=()=>{
   toast(navMuted?'Voice guidance muted':'Voice guidance on');
 };
 
-/* ---------- Bottom sheet (mobile): finger drag with snap states ---------- */
+/* ---------- Bottom sheet (mobile): finger drag with snap states ----------
+   Robust iOS implementation:
+   - Listeners live on the SHEET element itself (delegation), so a touch that
+     lands on ANY child of the header zone (grip pill, bar, header sliver)
+     still starts the drag.
+   - BOTH Pointer Events and raw Touch Events are wired; whichever fires
+     first owns the gesture (sheetDrag.src), the other is ignored, so there
+     is no double-handling. Touch handlers use {passive:false} and
+     preventDefault() so WebKit cannot steal the gesture for scrolling or
+     map panning mid-drag.
+   - The header zone is the top band of the sheet (the grip bar plus a
+     forgiving margin), computed from the sheet's own rect — it is the
+     element rendered at the top of the sheet in every view state.
+   - Heights are ALWAYS inline pixel values (dragging and snapped), so no
+     CSS class / dvh rule can fight or silently drop them. The half/expanded
+     classes are kept only for the content-overflow behaviour. */
 const sidePanel=$('sidePanel'),sheetToggle=$('sheetToggle');
 let sheetState='peek',sheetDrag=null,suppressSheetClick=false;
 function sheetSnapHeights(){const vh=window.innerHeight||800;return{peek:118,half:Math.round(vh*0.45),full:Math.round(vh*0.68)}}
 function applySheetState(state){
   sheetState=state;
-  sidePanel.style.height='';
+  const h=sheetSnapHeights();
   sidePanel.classList.add('anim');
   sidePanel.classList.toggle('expanded',state==='full');
   sidePanel.classList.toggle('half',state==='half');
+  sidePanel.style.height=h[state]+'px';
   sheetToggle.setAttribute('aria-expanded',String(state!=='peek'));
 }
 function setSheetExpanded(expanded){applySheetState(expanded?'full':'peek')}
-sheetToggle.addEventListener('pointerdown',e=>{
-  if(window.innerWidth>760)return;
-  sheetDrag={startY:e.clientY,startH:sidePanel.getBoundingClientRect().height,moved:false};
+const SHEET_HEADER_PX=56; /* grip bar (44px) + forgiving margin */
+function sheetInHeaderZone(clientY){
+  const r=sidePanel.getBoundingClientRect();
+  return clientY>=r.top-8&&clientY<=r.top+SHEET_HEADER_PX;
+}
+function sheetDragStart(clientY,src){
+  if(sheetDrag||window.innerWidth>760)return false;
+  if(!sheetInHeaderZone(clientY))return false;
+  sheetDrag={src:src,startY:clientY,startH:sidePanel.getBoundingClientRect().height,moved:false};
   sidePanel.classList.remove('anim');
-  try{sheetToggle.setPointerCapture(e.pointerId)}catch(err){}
-});
-sheetToggle.addEventListener('pointermove',e=>{
+  return true;
+}
+function sheetDragMove(clientY){
   if(!sheetDrag)return;
-  const dy=sheetDrag.startY-e.clientY;
+  const dy=sheetDrag.startY-clientY;
   if(Math.abs(dy)>4)sheetDrag.moved=true;
   if(!sheetDrag.moved)return;
   const h=sheetSnapHeights();
   const nh=Math.max(80,Math.min(h.full+48,sheetDrag.startH+dy));
   sidePanel.style.height=nh+'px';
-});
-function endSheetDrag(){
+}
+function sheetDragEnd(){
   if(!sheetDrag)return;
   const wasDrag=sheetDrag.moved;sheetDrag=null;
-  if(!wasDrag)return; /* plain tap — the click handler below toggles */
+  if(!wasDrag)return; /* plain tap — the click handler on the grip toggles */
   const hNow=sidePanel.getBoundingClientRect().height,h=sheetSnapHeights();
   let best='peek',bd=Infinity;
   [['peek',h.peek],['half',h.half],['full',h.full]].forEach(pair=>{const d=Math.abs(hNow-pair[1]);if(d<bd){bd=d;best=pair[0]}});
   applySheetState(best);
-  suppressSheetClick=true;setTimeout(()=>{suppressSheetClick=false},120);
+  suppressSheetClick=true;setTimeout(()=>{suppressSheetClick=false},350);
 }
-sheetToggle.addEventListener('pointerup',endSheetDrag);
-sheetToggle.addEventListener('pointercancel',endSheetDrag);
+/* Pointer Events path */
+sidePanel.addEventListener('pointerdown',e=>{
+  if(e.pointerType==='mouse'&&e.button!==0)return;
+  if(sheetDragStart(e.clientY,'pointer')){
+    try{sidePanel.setPointerCapture(e.pointerId)}catch(err){}
+  }
+});
+sidePanel.addEventListener('pointermove',e=>{if(sheetDrag&&sheetDrag.src==='pointer')sheetDragMove(e.clientY)});
+sidePanel.addEventListener('pointerup',()=>{if(sheetDrag&&sheetDrag.src==='pointer')sheetDragEnd()});
+sidePanel.addEventListener('pointercancel',()=>{if(sheetDrag&&sheetDrag.src==='pointer')sheetDragEnd()});
+/* Raw Touch Events path (iOS WebKit belt-and-braces) */
+sidePanel.addEventListener('touchstart',e=>{
+  if(sheetDrag)return; /* pointer path already owns this gesture */
+  if(e.touches.length!==1)return;
+  if(sheetDragStart(e.touches[0].clientY,'touch'))e.preventDefault();
+},{passive:false});
+sidePanel.addEventListener('touchmove',e=>{
+  if(!sheetDrag||sheetDrag.src!=='touch')return;
+  e.preventDefault(); /* stop scroll / map pan while dragging the sheet */
+  sheetDragMove(e.touches[0].clientY);
+},{passive:false});
+sidePanel.addEventListener('touchend',()=>{if(sheetDrag&&sheetDrag.src==='touch')sheetDragEnd()});
+sidePanel.addEventListener('touchcancel',()=>{if(sheetDrag&&sheetDrag.src==='touch')sheetDragEnd()});
+/* Tap on the grip still toggles; keyboard too */
 sheetToggle.onclick=()=>{if(suppressSheetClick)return;applySheetState(sheetState==='full'?'peek':'full')};
 sheetToggle.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();applySheetState(sheetState==='full'?'peek':'full');}};
+/* Keep the inline pixel height sane after rotation / viewport changes */
+window.addEventListener('resize',()=>{if(!sheetDrag&&window.innerWidth<=760)applySheetState(sheetState)});
 renderList();
 updateRouteButtons();
 </script>
