@@ -144,9 +144,13 @@ body.navigating .searchbar,body.navigating .chips,body.navigating .side,body.nav
 @media(max-width:760px){
  .searchbar{left:10px;top:10px;width:calc(100% - 20px)}
  .chips{left:10px;right:10px;top:66px}
- .side{left:0;right:0;top:auto;bottom:0;width:100%;max-width:100%;height:118px;max-height:76dvh;border-radius:20px 20px 0 0;transition:height .25s ease;box-shadow:0 -2px 14px rgba(32,33,36,.25)}
+ .side{left:0;right:0;top:auto;bottom:0;width:100%;max-width:100%;height:118px;max-height:76dvh;border-radius:20px 20px 0 0;box-shadow:0 -2px 14px rgba(32,33,36,.25)}
+ .side.anim{transition:height .28s cubic-bezier(.25,.8,.3,1)}
+ .side.half{height:45dvh}
  .side.expanded{height:68dvh}
- .sheetbar{display:flex;flex:none;height:30px;align-items:center;justify-content:center;cursor:pointer}
+ .side:not(.expanded) .results,.side:not(.expanded) .placeinfo,.side:not(.expanded) .dirbody{overflow:hidden}
+ .sheetbar{display:flex;flex:none;height:36px;align-items:center;justify-content:center;cursor:grab;touch-action:none;-webkit-user-select:none;user-select:none}
+ .sheetbar:active{cursor:grabbing}
  .sheet-grip{width:36px;height:4px;border-radius:3px;background:#c4c7c5}
  .live-panel{top:auto;bottom:128px;right:10px;width:186px}
  .mapbtns{right:10px;bottom:238px}
@@ -284,7 +288,9 @@ const $=id=>document.getElementById(id);
 let map,userPosition=null,destination=null,userMarker=null,activeName=null,activeFilter='';
 let gpsWatchId=null,recordingTrack=false,trackCoordinates=[],trackDistance=0,lastTrackPoint=null,followUser=true;
 let destMarker=null,mapStyle='roadmap',lastRoute=null,swapped=false,prevPos=null,prevPosTime=0,lastBearing=0;
+let routeProgressM=0,lastTrimM=-Infinity,navRouteCoords=null,navSnapPoint=null,navSnapIndex=0;
 const center=[-113.40,56.035];
+const FOLLOW_ZOOM=15,NAV_ZOOM=16,NAV_PITCH=50;
 function toast(message){const el=$('toast');el.textContent=message;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),3800)}
 function haversine(a,b){const R=6371000,rad=x=>x*Math.PI/180,dLat=rad(b[1]-a[1]),dLng=rad(b[0]-a[0]);const q=Math.sin(dLat/2)**2+Math.cos(rad(a[1]))*Math.cos(rad(b[1]))*Math.sin(dLng/2)**2;return 2*R*Math.asin(Math.sqrt(q))}
 function fmtDist(m){if(m==null||isNaN(m))return'—';if(m<1000)return Math.round(m/10)*10+' m';return (m/1000).toFixed(m<10000?1:0)+' km'}
@@ -319,6 +325,7 @@ function addAppLayers(){
   if(!map.getLayer('well-points'))map.addLayer({id:'well-points',type:'circle',source:'wells',paint:{'circle-color':'#f9ab00','circle-radius':5,'circle-stroke-width':1.6,'circle-stroke-color':'#fff'}});
   if(routeData){if(!map.getSource('route'))map.addSource('route',{type:'geojson',data:routeData});if(!map.getLayer('route-line'))map.addLayer({id:'route-line',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1a73e8','line-width':6,'line-opacity':.9}});}
   if(trackData&&trackCoordinates.length>1){if(!map.getSource('track'))map.addSource('track',{type:'geojson',data:trackData});if(!map.getLayer('track-line'))map.addLayer({id:'track-line',type:'line',source:'track',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1a73e8','line-width':5,'line-opacity':.85}});}
+  if(navRouteCoords)trimRouteLine();
 }
 map.on('style.load',addAppLayers);
 map.on('load',()=>{
@@ -454,7 +461,14 @@ function startGps(){
     toast(err.code===1?'Allow location access in your browser settings':('GPS error: '+err.message));
   },{enableHighAccuracy:true,maximumAge:1000,timeout:20000});
 }
-function locate(){followUser=true;startGps();if(userPosition)map.flyTo({center:userPosition,zoom:15});}
+function locate(){
+  followUser=true;startGps();
+  $('mapLocate').classList.add('on');
+  if(!userPosition)return;
+  if(navigating)map.easeTo({center:userPosition,zoom:NAV_ZOOM,pitch:NAV_PITCH,bearing:lastBearing||0,duration:700});
+  else map.easeTo({center:userPosition,zoom:FOLLOW_ZOOM,pitch:0,bearing:0,duration:700});
+}
+map.on('dragstart',()=>{if(!navigating){followUser=false;$('mapLocate').classList.remove('on');}});
 function toggleTrack(){
   if(!recordingTrack){
     recordingTrack=true;trackCoordinates=[];trackDistance=0;lastTrackPoint=null;trackData=null;
@@ -509,7 +523,7 @@ async function buildRoute(){
 }
 function clearRoute(){
   if(navigating)exitNav(false);
-  clearRouteLine();lastRoute=null;destination=null;activeName=null;swapped=false;
+  clearRouteLine();lastRoute=null;destination=null;activeName=null;swapped=false;navRouteCoords=null;navSnapPoint=null;routeProgressM=0;
   if(destMarker){destMarker.remove();destMarker=null}
   $('destination').value='';$('routeSummary').style.display='none';
   $('routehint').textContent='Select a location from the list or map, allow GPS access, then build a route. The road network in remote field areas may be incomplete.';
@@ -587,6 +601,31 @@ function distToPolyline(p,coords){
   }
   return best;
 }
+function snapToRoute(pos,coords){
+  const kx=111320*Math.cos(pos[1]*Math.PI/180),ky=110540;
+  let best={d:Infinity,point:coords[0],along:0,index:0},acc=0;
+  for(let i=0;i<coords.length-1;i++){
+    const a=coords[i],b=coords[i+1];
+    const ax=(a[0]-pos[0])*kx,ay=(a[1]-pos[1])*ky,bx=(b[0]-pos[0])*kx,by=(b[1]-pos[1])*ky;
+    const dx=bx-ax,dy=by-ay,L2=dx*dx+dy*dy;
+    let t=L2?-(ax*dx+ay*dy)/L2:0;t=Math.max(0,Math.min(1,t));
+    const d=Math.hypot(ax+t*dx,ay+t*dy),segLen=haversine(a,b);
+    if(d<best.d)best={d,point:[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t],along:acc+segLen*t,index:i};
+    acc+=segLen;
+  }
+  return best;
+}
+function trimRouteLine(){
+  if(!navRouteCoords||navRouteCoords.length<2||!navSnapPoint)return;
+  const src=map.getSource('route');if(!src)return;
+  const coords=[navSnapPoint].concat(navRouteCoords.slice(navSnapIndex+1));
+  src.setData({type:'Feature',geometry:{type:'LineString',coordinates:coords},properties:{}});
+}
+function resetRouteProgress(){
+  routeProgressM=0;lastTrimM=-Infinity;navSnapPoint=null;navSnapIndex=0;
+  navRouteCoords=(lastRoute&&lastRoute.geometry&&lastRoute.geometry.coordinates)?lastRoute.geometry.coordinates:null;
+  if(routeData&&map.getSource('route'))map.getSource('route').setData(routeData);
+}
 async function startNav(){
   if(!destination||!userPosition){toast('GPS position and destination are required');return}
   if(!lastRoute){await buildRoute();if(!lastRoute){toast('Build the route first');return}}
@@ -595,9 +634,10 @@ async function startNav(){
   navIndex=navSteps.findIndex(s=>s.step.maneuver.type!=='depart');
   if(navIndex<0)navIndex=0;
   navAnn={};offRouteCount=0;rerouting=false;navigating=true;followUser=true;
+  resetRouteProgress();
   document.body.classList.add('navigating');
   $('navBanner').classList.add('on');$('navCard').classList.add('on');
-  map.easeTo({center:userPosition,zoom:16,pitch:50,duration:800});
+  map.easeTo({center:userPosition,zoom:NAV_ZOOM,pitch:NAV_PITCH,duration:800});
   updateNavBanner();
   speakNow('Starting navigation to '+destination.name+'. '+navSteps[0].text);
   toast('Navigation started — keep this page open');
@@ -618,7 +658,10 @@ function updateNavBanner(){
 }
 function navCamera(c){
   const bearing=(c.heading!=null&&!isNaN(c.heading)&&c.speed&&c.speed>1)?c.heading:lastBearing;
-  map.easeTo({center:userPosition,zoom:Math.max(map.getZoom(),15.5),pitch:50,bearing:bearing||0,duration:600});
+  /* No zoom passed on purpose: the camera follows position/bearing/pitch but keeps
+     whatever zoom the user last chose (pinch gesture or +/- buttons). The default
+     nav zoom is only set once, when navigation starts (startNav / locate). */
+  map.easeTo({center:userPosition,pitch:NAV_PITCH,bearing:bearing||0,duration:600});
 }
 function navUpdate(pos,c){
   if(!navigating||rerouting||!navSteps.length)return;
@@ -637,6 +680,15 @@ function navUpdate(pos,c){
     else speakNow(nx.text);
   }
   updateNavBanner();
+  /* travelled route disappears behind the user: snap progress along the
+     polyline and redraw the route source with only the remaining geometry */
+  if(lastRoute&&lastRoute.geometry){
+    const snap=snapToRoute(pos,lastRoute.geometry.coordinates);
+    if(snap.d<=60&&snap.along>routeProgressM){
+      routeProgressM=snap.along;navSnapPoint=snap.point;navSnapIndex=snap.index;
+      if(routeProgressM-lastTrimM>5){lastTrimM=routeProgressM;trimRouteLine();}
+    }
+  }
   /* off-route detection */
   if(lastRoute&&lastRoute.geometry){
     const off=distToPolyline(pos,lastRoute.geometry.coordinates);
@@ -654,7 +706,7 @@ async function reroute(){
     lastRoute=route;drawRoute(route.geometry);
     navSteps=buildNavSteps(route);
     navIndex=navSteps.findIndex(s=>s.step.maneuver.type!=='depart');if(navIndex<0)navIndex=0;
-    navAnn={};updateNavBanner();
+    navAnn={};resetRouteProgress();updateNavBanner();
     if(navSteps[navIndex])speak(navSteps[navIndex].text);
   }catch(e){toast('Reroute failed: '+e.message)}
   finally{rerouting=false}
@@ -666,6 +718,8 @@ function arriveNav(){
 }
 function exitNav(keepToast){
   navigating=false;navSteps=[];navIndex=0;
+  if(routeData&&map.getSource('route'))map.getSource('route').setData(routeData);
+  navRouteCoords=null;navSnapPoint=null;navSnapIndex=0;routeProgressM=0;lastTrimM=-Infinity;
   if('speechSynthesis' in window)try{window.speechSynthesis.cancel()}catch(e){}
   document.body.classList.remove('navigating');
   $('navBanner').classList.remove('on');$('navCard').classList.remove('on');
@@ -685,11 +739,48 @@ $('navMute').onclick=()=>{
   toast(navMuted?'Voice guidance muted':'Voice guidance on');
 };
 
-/* ---------- Bottom sheet (mobile) ---------- */
+/* ---------- Bottom sheet (mobile): finger drag with snap states ---------- */
 const sidePanel=$('sidePanel'),sheetToggle=$('sheetToggle');
-function setSheetExpanded(expanded){sidePanel.classList.toggle('expanded',expanded);sheetToggle.setAttribute('aria-expanded',String(expanded));}
-sheetToggle.onclick=()=>setSheetExpanded(!sidePanel.classList.contains('expanded'));
-sheetToggle.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setSheetExpanded(!sidePanel.classList.contains('expanded'));}};
+let sheetState='peek',sheetDrag=null,suppressSheetClick=false;
+function sheetSnapHeights(){const vh=window.innerHeight||800;return{peek:118,half:Math.round(vh*0.45),full:Math.round(vh*0.68)}}
+function applySheetState(state){
+  sheetState=state;
+  sidePanel.style.height='';
+  sidePanel.classList.add('anim');
+  sidePanel.classList.toggle('expanded',state==='full');
+  sidePanel.classList.toggle('half',state==='half');
+  sheetToggle.setAttribute('aria-expanded',String(state!=='peek'));
+}
+function setSheetExpanded(expanded){applySheetState(expanded?'full':'peek')}
+sheetToggle.addEventListener('pointerdown',e=>{
+  if(window.innerWidth>760)return;
+  sheetDrag={startY:e.clientY,startH:sidePanel.getBoundingClientRect().height,moved:false};
+  sidePanel.classList.remove('anim');
+  try{sheetToggle.setPointerCapture(e.pointerId)}catch(err){}
+});
+sheetToggle.addEventListener('pointermove',e=>{
+  if(!sheetDrag)return;
+  const dy=sheetDrag.startY-e.clientY;
+  if(Math.abs(dy)>4)sheetDrag.moved=true;
+  if(!sheetDrag.moved)return;
+  const h=sheetSnapHeights();
+  const nh=Math.max(80,Math.min(h.full+48,sheetDrag.startH+dy));
+  sidePanel.style.height=nh+'px';
+});
+function endSheetDrag(){
+  if(!sheetDrag)return;
+  const wasDrag=sheetDrag.moved;sheetDrag=null;
+  if(!wasDrag)return; /* plain tap — the click handler below toggles */
+  const hNow=sidePanel.getBoundingClientRect().height,h=sheetSnapHeights();
+  let best='peek',bd=Infinity;
+  [['peek',h.peek],['half',h.half],['full',h.full]].forEach(pair=>{const d=Math.abs(hNow-pair[1]);if(d<bd){bd=d;best=pair[0]}});
+  applySheetState(best);
+  suppressSheetClick=true;setTimeout(()=>{suppressSheetClick=false},120);
+}
+sheetToggle.addEventListener('pointerup',endSheetDrag);
+sheetToggle.addEventListener('pointercancel',endSheetDrag);
+sheetToggle.onclick=()=>{if(suppressSheetClick)return;applySheetState(sheetState==='full'?'peek':'full')};
+sheetToggle.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();applySheetState(sheetState==='full'?'peek':'full');}};
 renderList();
 updateRouteButtons();
 </script>
