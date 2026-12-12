@@ -4,11 +4,12 @@ An online vehicle navigation prototype for the area covered by the CNRL MAP data
 
 ## Current prototype
 
-- MapLibre GL JS map interface.
+- Google Maps-style interface (floating search bar, category chips, place card, directions view) built on MapLibre GL JS, with switchable roadmap / satellite map types.
 - 487 locations from the CNRL MAP database (names and coordinates).
 - Location search and destination selection.
-- Browser GPS positioning.
+- Browser GPS positioning with live speed, accuracy and heading.
 - Online driving routes powered by OSRM.
+- Turn-by-turn navigation with a Google Maps-style nav banner, off-route recalculation, and voice guidance via the Web Speech API.
 - GitHub Pages hosting.
 
 ## Current limitations
