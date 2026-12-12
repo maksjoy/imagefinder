@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Capacitor / Android build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/app/release/
+
+# Capacitor / iOS build outputs
+ios/App/Pods/
+ios/App/build/
+ios/App/output/
+ios/DerivedData/
+ios/App/App.xcarchive/
+*.xcuserstate
+xcuserdata/
+
+# Misc
+.DS_Store
+*.log
